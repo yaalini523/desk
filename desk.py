@@ -30,6 +30,7 @@ def read_ndjson(path):
 
 
 def load_data(history, path):
+    # Replaces the pinned data with the records from an NDJSON file.
     lines = read_ndjson(path)
     if lines is None:
         return
@@ -45,7 +46,7 @@ def print_history(history):
     print(f"{'system':>9}: (Desk system prompt)")
     for m in history:
         if m.get("pinned"):
-            print(f"{m['role']:>9}: [order data, {m['records']} records, pinned]")
+            print(f"{m['role']:>9}: [order data, {len(m.get('lines', []))} records, pinned]")
         else:
             print(f"{m['role']:>9}: {m['content'][:70]}")
     print(f"messages in memory: {len(history)}")
@@ -53,7 +54,8 @@ def print_history(history):
 
 def main():
     parser = argparse.ArgumentParser(description="Desk, Meridian's ops assistant")
-    parser.add_argument("--data", help="NDJSON file to load when the chat starts")
+    parser.add_argument("--data", help="NDJSON file to load when the chat starts, "
+                                       "for example output/results.jsonl")
     args = parser.parse_args()
 
     history = new_history()
@@ -78,10 +80,10 @@ def main():
             print_history(history)
             continue
         if line == "/reset":
-            # Clears the conversation but keeps the loaded data.
+            # Clears the conversation but keeps the pinned data.
             history[:] = [m for m in history if m.get("pinned")]
             running_total = 0
-            print("conversation cleared (data is still loaded)")
+            print("conversation cleared (pinned data is still loaded)")
             continue
         if line.startswith("/save "):
             name = line[6:].strip()
@@ -104,7 +106,7 @@ def main():
         # 1. Build user message
         add_turn(history, "user", line)
 
-        # 2. Call the model. The data is already in history, so nothing extra is added.
+        # 2. Call the model. The pinned data is already in history.
         print("desk> ", end="", flush=True)
         try:
             text, in_tok, out_tok, latency, stop = call_model(

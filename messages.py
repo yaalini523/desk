@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from prompts import SYSTEM_PROMPT
+from prompts import SYSTEM_PROMPT, EXTRACT_PROMPT
 
 TOKEN_LIMIT = 2000
 SESSIONS_DIR = Path("sessions")
@@ -20,18 +20,23 @@ def remove_data(history):
 
 
 def set_data(history, lines):
-    # Replaces any data already loaded. There is only ever one data message.
+    # Replaces any pinned data. There is only ever one data message.
     remove_data(history)
     text = (f"Order records ({len(lines)}), one JSON object per line. "
             "Use them to answer my questions:\n" + "\n".join(lines))
-    history.append({"role": "user", "content": text, "pinned": True, "records": len(lines)})
+    history.append({"role": "user", "content": text, "pinned": True, "lines": list(lines)})
+
+
+def data_lines(history):
+    # The records currently pinned in this session.
+    for m in history:
+        if m.get("pinned"):
+            return list(m.get("lines", []))
+    return []
 
 
 def data_count(history):
-    for m in history:
-        if m.get("pinned"):
-            return m["records"]
-    return 0
+    return len(data_lines(history))
 
 
 def estimate_tokens(text):
@@ -67,6 +72,20 @@ def window(history):
 
 def build_messages(history):
     return [{"role": "system", "content": SYSTEM_PROMPT}] + window(history)
+
+
+def extract_messages(email_text):
+    # Extraction uses its own messages, not the chat history.
+    return [{"role": "user", "content": EXTRACT_PROMPT + "\n\nEmail:\n" + email_text}]
+
+
+def repair_messages(messages, bad_output, error):
+    # Show the model its own bad answer and the exact error, then ask for a fix.
+    return messages + [
+        {"role": "assistant", "content": bad_output},
+        {"role": "user", "content": "That was not valid for the schema. Error:\n"
+                                    + error + "\nReturn the corrected JSON object only."},
+    ]
 
 
 def save_session(history, name):
