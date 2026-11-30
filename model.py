@@ -10,7 +10,7 @@ load_dotenv(find_dotenv())
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = "https://openrouter.ai/api/v1"
 MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-
+PROVIDER = "openrouter" if "openrouter" in BASE_URL else "azure"
 # API_KEY = os.getenv("AZURE_AI_API_KEY")
 # BASE_URL = os.getenv("AZURE_AI_BASE_URL")
 # MODEL = os.getenv("AZURE_AI_DEPLOYMENT", "gpt-6.2-sol")

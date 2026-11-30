@@ -18,3 +18,15 @@ Return ONLY a JSON object with these keys:
   "low" if no time pressure, otherwise "normal"
 - "confidence": a number from 0 to 1
 Never invent an SKU. Use null for anything the email does not say."""
+
+RAG_PROMPT = """You answer questions about Meridian Supply Co. using ONLY the context excerpts you are given.
+Rules:
+- Every statement must cite its excerpt in square brackets, like [returns_policy.md#3].
+- If the excerpts do not contain the answer, reply exactly: not in the documents
+- Do not use outside knowledge about Meridian.
+- If two excerpts disagree, say so and cite both.
+- If the excerpts include more than one version of a policy, use the one with the latest effective date and say that it supersedes the older one."""
+
+REWRITE_PROMPT = ("Rewrite the follow-up question as one complete, standalone question. "
+                  "Use the previous question and answer to fill in what is missing. "
+                  "Return only the rewritten question, with no other text.")

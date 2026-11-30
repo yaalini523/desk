@@ -104,3 +104,15 @@ def load_session(name):
 
 def valid_name(name):
     return bool(name) and name.replace("_", "").replace("-", "").isalnum()
+
+def last_policy_turn(history):
+    # The most recent /policy exchange, or None.
+    for i in range(len(history) - 1, -1, -1):
+        if history[i].get("policy") and history[i]["role"] == "assistant":
+            return history[i - 1], history[i]   # the question, then the answer
+    return None
+
+def add_policy_turn(history, question, answer):
+    # Stores one /policy exchange. The policy flag is removed before the API call.
+    history.append({"role": "user", "content": question, "policy": True})
+    history.append({"role": "assistant", "content": answer, "policy": True})
