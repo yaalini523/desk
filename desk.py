@@ -1,27 +1,38 @@
 import argparse
+import asyncio
 import json
 import re
+import traceback
 from pathlib import Path
 
 import psycopg
 
-from agent import agent_loop, answer_once
+from agent import run_agent
 from config import SEARCH_MODE, TOP_K, USE_FILTER
 from messages import (add_policy_turn, add_turn, build_messages, data_count,
-                      last_policy_turn, load_session, new_history, save_session,
-                      set_data, valid_name)
+                      load_session, new_history, save_session, set_data,
+                      valid_name, window)
 from model import call_model
 from parse import estimate_cost
 from prompts import RAG_PROMPT, REWRITE_PROMPT
 from search import hybrid_search
-from agent import agent_loop, answer_once
 
-FOLLOW_UP = re.compile(r"^(what about|how about|and |what if|for |and for|what else|same)\b",
-                       re.IGNORECASE)
+# Starter words and references that mean "this depends on the previous turn".
+# Bare "it" and "that" are left out, because they match too many ordinary sentences.
+FOLLOW_UP = re.compile(
+    r"^(what about|how about|and |what if|for |and for|what else|same)\b"
+    r"|\b(its|this order|that order|those|them|second one|first one|previous)\b",
+    re.IGNORECASE,
+)
 
 
 def show_piece(piece):
     print(piece, end="", flush=True)
+
+
+def recent_turns(history):
+    # Conversation turns only. Pinned NDJSON data is excluded.
+    return [m for m in history if not m.get("pinned")]
 
 
 # ---------- structured data (from --data) ----------
@@ -53,29 +64,33 @@ def load_data(history, path):
     print(f"loaded {len(lines)} records from {path}")
 
 
-# ---------- policy search (/policy) ----------
+# ---------- follow-up handling (one place, used by every path) ----------
 
 def rewrite(question, history):
-    prev = last_policy_turn(history)
-    if prev is None:
-        return question
-    q_msg, a_msg = prev
-    messages = [
+    # One short model call. Uses the last two exchanges.
+    turns = recent_turns(history)[-4:]
+    transcript = "\n".join(f"{m['role']}: {m['content'][:800]}" for m in turns)
+    text, *_ = call_model([
         {"role": "system", "content": REWRITE_PROMPT},
-        {"role": "user", "content":
-            f"Previous question: {q_msg['content']}\n"
-            f"Previous answer: {a_msg['content']}\n"
-            f"Follow-up: {question}"},
-    ]
-    text, *_ = call_model(messages)
-    return text.strip()
+        {"role": "user",
+         "content": f"Conversation so far:\n{transcript}\n\nFollow-up: {question}"},
+    ])
+    return text.strip() or question
 
 
-def ask_policy(question, history):
-    if FOLLOW_UP.search(question) and last_policy_turn(history):
-        question = rewrite(question, history)
-        print(f"rewritten as: {question}\n")
+def standalone(line, history):
+    # Returns the question to search or ask with. The original line is stored separately.
+    if FOLLOW_UP.search(line) and recent_turns(history):
+        question = rewrite(line, history)
+        if question != line:
+            print(f"rewritten as: {question}\n")
+        return question
+    return line
 
+
+# ---------- policy search (/policy) ----------
+
+def ask_policy(question, original, history):
     try:
         rows = hybrid_search(question, TOP_K, USE_FILTER, SEARCH_MODE)
     except psycopg.errors.UndefinedTable:
@@ -95,14 +110,28 @@ def ask_policy(question, history):
         {"role": "system", "content": RAG_PROMPT},
         {"role": "user", "content": f"Context excerpts:\n\n{context}\n\nQuestion: {question}"},
     ]
-    try:
-        text, in_tok, out_tok, latency, stop = call_model(messages, on_text=show_piece)
-    except Exception as e:
-        print(f"\nError: {e}")
-        return
+    text, in_tok, out_tok, latency, stop = call_model(messages, on_text=show_piece)
     print()
     print(f"[policy answer | stop={stop} in={in_tok} out={out_tok} latency={latency:.2f}s]")
-    add_policy_turn(history, question, text)
+    add_policy_turn(history, original, text)
+
+
+# ---------- agent path (/tools and /agent share this) ----------
+
+def run_agent_turn(line, history, max_steps, read_only):
+    # Rewrite first, using only earlier turns. Then store the original text.
+    prior = window(recent_turns(history))
+    question = standalone(line, history)
+    add_turn(history, "user", line)
+    try:
+        reply = asyncio.run(run_agent(question, max_steps=max_steps,
+                                      prior=prior, read_only=read_only))
+        print(reply)
+        add_turn(history, "assistant", reply)
+    except BaseException as e:
+        history.pop()          # remove only the user turn added above
+        traceback.print_exc()
+        print(f"Error: {e}")
 
 
 # ---------- chat ----------
@@ -121,6 +150,8 @@ def print_history(history):
 def main():
     parser = argparse.ArgumentParser(description="Desk, Meridian's ops assistant")
     parser.add_argument("--data", help="NDJSON file of order records, for example output/results.jsonl")
+    parser.add_argument("--read-only", action="store_true",
+                        help="block write tools in /tools and /agent")
     args = parser.parse_args()
 
     history = new_history()
@@ -128,7 +159,8 @@ def main():
     if args.data:
         load_data(history, args.data)
 
-    print("Desk chat. Commands: /policy <q>  /tools <q>  /agent <q>  "
+    label = " [READ-ONLY]" if args.read_only else ""
+    print(f"Desk chat{label}. Commands: /policy <q>  /tools <q>  /agent <q>  "
           "/show  /reset  /save <name>  /load <name>  /exit")
 
     while True:
@@ -144,21 +176,6 @@ def main():
             break
         if line == "/show":
             print_history(history)
-            continue
-        if line.startswith("/policy "):
-            ask_policy(line[8:].strip(), history)
-            continue
-        if line.startswith("/tools "):
-            try:
-                print(answer_once(line[7:].strip()))
-            except Exception as e:
-                print(f"Error: {e}")
-            continue
-        if line.startswith("/agent "):
-            try:
-                print(agent_loop(line[7:].strip()))
-            except Exception as e:
-                print(f"Error: {e}")
             continue
         if line == "/reset":
             history[:] = [m for m in history if m.get("pinned")]
@@ -182,8 +199,23 @@ def main():
                 history = loaded
                 print(f"loaded {len(history)} messages, {data_count(history)} data records")
             continue
+        if line.startswith("/policy "):
+            original = line[8:].strip()
+            if not original:
+                continue
+            try:
+                ask_policy(standalone(original, history), original, history)
+            except Exception as e:
+                print(f"Error: {e}")
+            continue
+        if line.startswith("/tools "):
+            run_agent_turn(line[7:].strip(), history, max_steps=2, read_only=args.read_only)
+            continue
+        if line.startswith("/agent "):
+            run_agent_turn(line[7:].strip(), history, max_steps=6, read_only=args.read_only)
+            continue
 
-        # Normal question: build user message, call the model, store the reply
+        # Normal question: store the user turn, call the model, store the reply
         add_turn(history, "user", line)
         print("desk> ", end="", flush=True)
         try:

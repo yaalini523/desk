@@ -1,2 +1,8 @@
 openai
 python-dotenv
+pydantic
+psycopg[binary]
+pgvector
+sentence-transformers
+rank-bm25
+mcp<2

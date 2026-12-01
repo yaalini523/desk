@@ -27,6 +27,17 @@ Rules:
 - If two excerpts disagree, say so and cite both.
 - If the excerpts include more than one version of a policy, use the one with the latest effective date and say that it supersedes the older one."""
 
-REWRITE_PROMPT = ("Rewrite the follow-up question as one complete, standalone question. "
-                  "Use the previous question and answer to fill in what is missing. "
-                  "Return only the rewritten question, with no other text.")
+REWRITE_PROMPT = (
+    "Rewrite the follow-up question as one complete, standalone question. "
+    "Use the conversation history to resolve pronouns or missing references "
+    "(such as 'it', 'that order', 'the second one', or 'what about bulk?'). "
+    "If the question is already standalone, return it unchanged. "
+    "Return only the rewritten question, with no other text."
+)
+
+AGENT_PROMPT = (SYSTEM_PROMPT +
+    " Use the tools to look up facts. Never guess order, stock, price or policy details."
+    " If a tool returns an error, say so and do not invent a result."
+    " When an answer uses a policy excerpt, cite it in square brackets using the id"
+    " returned by the tool, for example [returns_policy_2026.md#2]."
+    " If the policy tool returns nothing relevant, reply exactly: not in the documents")
