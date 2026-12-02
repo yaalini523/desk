@@ -24,6 +24,8 @@ os.chdir(BASE_DIR)
 import tools
 
 POLICY_DIR = Path("meridian-seed/policies")
+MEMORY_DIR = Path("memory")
+MEMORY_FILE = MEMORY_DIR / "customers.json"
 
 
 def log(msg):
@@ -220,6 +222,105 @@ def draft_email(to: str, subject: str, body: str) -> str:
 
 SCOPE_OF["draft_email"] = "write"
 
+
+# ---------- per-customer long-term memory ----------
+
+FORBIDDEN_MEMORY_KEYS = {
+    "password", "secret", "api_key", "token", "access_token",
+    "private_key", "credit_card", "card_number", "cvv",
+}
+
+
+def memory_key_allowed(key):
+    return key.lower().strip().replace("-", "_") not in FORBIDDEN_MEMORY_KEYS
+
+
+def find_forbidden_keys(value, path=""):
+    # Walks nested dicts and lists, so a secret cannot hide one level down.
+    found = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not memory_key_allowed(str(k)):
+                found.append(f"{path}{k}")
+            found += find_forbidden_keys(v, f"{path}{k}.")
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            found += find_forbidden_keys(v, f"{path}{i}.")
+    return found
+
+
+def customer_key(customer):
+    return customer.strip().lower()
+
+
+def load_customer_memory():
+    if not MEMORY_FILE.exists():
+        return {}
+    try:
+        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def save_customer_memory(data):
+    MEMORY_DIR.mkdir(exist_ok=True)
+    MEMORY_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+@mcp.tool()
+def read_customer_memory(customer: str) -> str:
+    """Read remembered preferences and open facts for one customer.
+    Use only when relevant to the current customer request."""
+    def read():
+        record = load_customer_memory().get(customer_key(customer), {})
+        return {"ok": True, "customer": customer, "memory": record}
+    return guarded("read_customer_memory", read)
+
+
+SCOPE_OF["read_customer_memory"] = "read"
+
+
+@mcp.tool()
+def write_customer_memory(customer: str, facts: dict) -> str:
+    """Store new customer preferences or facts. Never store passwords, tokens,
+    payment card data or other secrets."""
+    def write():
+        if not isinstance(facts, dict):
+            raise ValueError("facts must be an object")
+        bad = find_forbidden_keys(facts)
+        if bad:
+            raise ValueError(f"refused to store sensitive keys: {bad}")
+        data = load_customer_memory()
+        data[customer_key(customer)] = facts
+        save_customer_memory(data)
+        return {"ok": True, "customer": customer, "stored": facts}
+    return guarded("write_customer_memory", write)
+
+
+SCOPE_OF["write_customer_memory"] = "write"
+
+
+@mcp.tool()
+def update_customer_memory(customer: str, facts: dict) -> str:
+    """Update selected fields in an existing customer memory record.
+    Never store passwords, tokens, payment card data or other secrets."""
+    def update():
+        if not isinstance(facts, dict):
+            raise ValueError("facts must be an object")
+        bad = find_forbidden_keys(facts)
+        if bad:
+            raise ValueError(f"refused to store sensitive keys: {bad}")
+        data = load_customer_memory()
+        record = data.get(customer_key(customer), {})
+        record.update(facts)
+        data[customer_key(customer)] = record
+        save_customer_memory(data)
+        return {"ok": True, "customer": customer, "stored": record}
+    return guarded("update_customer_memory", update)
+
+
+SCOPE_OF["update_customer_memory"] = "write"
 
 # ---------- resources: the policy documents ----------
 

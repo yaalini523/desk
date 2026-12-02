@@ -27,6 +27,23 @@ class SimulatedRateLimit(Exception):
     status_code = 429
 
 
+def create_agent_response(messages, tools=None):
+    """Create a non-streaming agent response with retryable provider failures."""
+    for attempt in range(1, MAX_TRIES + 1):
+        try:
+            kwargs = {"model": MODEL, "input": messages}
+            if tools is not None:
+                kwargs["tools"] = tools
+            return client.responses.create(**kwargs)
+        except Exception as e:
+            code = getattr(e, "status_code", None)
+            is_network = isinstance(e, (APIConnectionError, APITimeoutError))
+            print(f"[Retry] agent call attempt {attempt}/{MAX_TRIES} failed: {e}")
+            if (code not in RETRY_CODES and not is_network) or attempt == MAX_TRIES:
+                raise
+            time.sleep(2 ** (attempt - 1))
+
+
 def call_model(messages, on_text=None):
     """Stream the reply and return what the model said and why it stopped.
 

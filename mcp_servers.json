@@ -1,17 +1,12 @@
-
 {
   "mcpServers": {
     "meridian-ops-http": {
       "url": "http://127.0.0.1:8000/mcp",
-      "token_env": "MCP_READ_TOKEN"
+      "token_env": "MCP_WRITE_TOKEN"
     },
     "filesystem": {
-      "command": "npx.cmd",
-      "args": [
-        "-y",
-        "@modelcontextprotocol/server-filesystem",
-        "C:\\Users\\Orcon\\Downloads\\desk\\desk\\mcp-test-files"
-      ]
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\Orcon\\Downloads\\desk\\desk\\mcp-test-files"]
     }
   }
 }
