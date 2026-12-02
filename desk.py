@@ -7,7 +7,7 @@ from pathlib import Path
 
 import psycopg
 
-from agent import run_agent
+from agent import SCRATCHPAD_FILE, clear_scratchpad, run_agent
 from config import SEARCH_MODE, TOP_K, USE_FILTER
 from messages import (add_policy_turn, add_turn, build_messages, data_count,
                       load_session, new_history, save_session, set_data,
@@ -118,8 +118,9 @@ def ask_policy(question, original, history):
 
 # ---------- agent path (/tools and /agent share this) ----------
 
-def run_agent_turn(line, history, max_steps, read_only):
-    # Rewrite first, using only earlier turns. Then store the original text.
+def run_agent_turn(line, history, max_steps, read_only, keep_scratchpad=False):
+    if not keep_scratchpad:
+        clear_scratchpad()          # each new task starts with a clean scratchpad
     prior = window(recent_turns(history))
     question = standalone(line, history)
     add_turn(history, "user", line)
@@ -129,7 +130,7 @@ def run_agent_turn(line, history, max_steps, read_only):
         print(reply)
         add_turn(history, "assistant", reply)
     except BaseException as e:
-        history.pop()          # remove only the user turn added above
+        history.pop()               # remove only the user turn added above
         traceback.print_exc()
         print(f"Error: {e}")
 
@@ -212,7 +213,10 @@ def main():
             run_agent_turn(line[7:].strip(), history, max_steps=2, read_only=args.read_only)
             continue
         if line.startswith("/agent "):
-            run_agent_turn(line[7:].strip(), history, max_steps=6, read_only=args.read_only)
+            text = line[7:].strip()
+            keep = text.lower().startswith("continue")   # "continue ..." keeps the scratchpad
+            run_agent_turn(text, history, max_steps=6, read_only=args.read_only,
+                           keep_scratchpad=keep)
             continue
 
         # Normal question: store the user turn, call the model, store the reply

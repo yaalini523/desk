@@ -40,4 +40,9 @@ AGENT_PROMPT = (SYSTEM_PROMPT +
     " If a tool returns an error, say so and do not invent a result."
     " When an answer uses a policy excerpt, cite it in square brackets using the id"
     " returned by the tool, for example [returns_policy_2026.md#2]."
-    " If the policy tool returns nothing relevant, reply exactly: not in the documents")
+    " If the policy tool returns nothing relevant, reply exactly: not in the documents"
+    " Answer only from tool results or the conversation."
+    " If the answer is not in them, reply exactly: not in the documents."
+    " Do not answer from general knowledge, even when you are sure."
+    " If a tool returns an error, tell the user the error and stop."
+    " Do not guess the missing result.")

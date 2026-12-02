@@ -14,7 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
-from model import MODEL, client
+from model import create_agent_response          # retry wrapper lives in model.py
 from prompts import AGENT_PROMPT
 
 load_dotenv(find_dotenv())
@@ -24,9 +24,9 @@ MAX_STEPS = 6
 TIMEOUT_SECONDS = 300
 REPEAT_LIMIT = 3
 TOKEN_BUDGET = 60000
-MAX_RESULT_CHARS = 4000       # results longer than this are saved to a file
-MAX_FOUND_TOOLS = 8           # how many tools find_tools returns at most
-COMPACT_ESTIMATE_TOKENS = 5000
+MAX_RESULT_CHARS = 4000            # results longer than this are saved to a file
+MAX_FOUND_TOOLS = 4                # how many tools find_tools returns at most
+COMPACT_ESTIMATE_TOKENS = 12000
 SCRATCHPAD_FILE = Path("scratchpad.md")
 SCRATCHPAD_LIMIT = 4000
 TOOL_RESULTS_DIR = Path("tool-results")
@@ -136,12 +136,13 @@ async def discover_tools(sessions):
 
 
 def find_in_catalogue(catalogue, query):
-    # Match each word of the query against the tool name and description.
+    # Name matches count 3 points, description matches count 1 point.
     words = [w for w in query.lower().split() if len(w) > 2]
     scored = []
     for name, tool in catalogue.items():
-        text = f"{name} {tool['description']}".lower()
-        score = sum(1 for w in words if w in text)
+        name_text = name.lower()
+        desc_text = tool["description"].lower()
+        score = sum(3 for w in words if w in name_text) + sum(1 for w in words if w in desc_text)
         if score:
             scored.append((score, name))
     scored.sort(reverse=True)
@@ -163,6 +164,12 @@ def update_scratchpad(content):
                 "Shorten it and try again.")
     SCRATCHPAD_FILE.write_text(content, encoding="utf-8")
     return f"Saved scratchpad to {SCRATCHPAD_FILE}"
+
+
+def clear_scratchpad():
+    # Called at the start of each new /agent task, so notes do not bleed between jobs.
+    if SCRATCHPAD_FILE.exists():
+        SCRATCHPAD_FILE.unlink()
 
 
 # ---------- tool results: save large ones, read them in pages ----------
@@ -214,7 +221,7 @@ async def call_tool(owner, name, arguments, read_only=False, run_id=None):
     text = "".join(c.text for c in result.content if hasattr(c, "text"))
     status = "error" if result.isError else "ok"
     print(f"    -> {status} ({len(text)} chars)")
-
+    
     if len(text) <= MAX_RESULT_CHARS:
         return text
     handle = save_tool_result(run_id or uuid4().hex, name, text)
@@ -225,6 +232,16 @@ async def call_tool(owner, name, arguments, read_only=False, run_id=None):
     }, ensure_ascii=False)
 
 
+def tool_failed(result):
+    # True when a tool result is a JSON object with "ok": false.
+    # Plain-text results (some servers return text) are treated as success.
+    try:
+        data = json.loads(result)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("ok") is False
+
+
 def stop_report(reason, calls, tokens, started):
     lines = [f"Stopped: {reason}. No final answer was produced.",
              f"Used: {len(calls)} tool call(s), tokens={tokens}, "
@@ -233,15 +250,6 @@ def stop_report(reason, calls, tokens, started):
         lines.append("Tool calls made:")
         lines += [f"  {n}. {name}({args})" for n, (name, args) in enumerate(calls, start=1)]
     return "\n".join(lines)
-
-
-# ---------- model call ----------
-
-def create_agent_response(items, tools=None):
-    kwargs = {"model": MODEL, "input": items}
-    if tools:
-        kwargs["tools"] = tools
-    return client.responses.create(**kwargs)
 
 
 # ---------- context measurement ----------
@@ -288,12 +296,15 @@ def show_context(step, counts):
 
 def save_context_usage(run_id, step, counts, usage):
     METRICS_DIR.mkdir(exist_ok=True)
+    details = getattr(usage, "input_tokens_details", None) if usage else None
+    cached = getattr(details, "cached_tokens", 0) if details else 0
     record = {
         "run_id": run_id,
         "step": step,
         "estimated_tokens": counts,
         "actual_input_tokens": usage.input_tokens if usage else None,
         "actual_output_tokens": usage.output_tokens if usage else None,
+        "cached_tokens": cached,
     }
     with (METRICS_DIR / "context_usage.jsonl").open("a", encoding="utf-8") as file:
         file.write(json.dumps(record) + "\n")
@@ -311,9 +322,10 @@ def clear_stale_tool_results(items, keep=4):
         items[i] = item
 
 
-def compact_history(items, question):
-    # Summarise the run so far. The summary keeps goal, decisions, open items and IDs.
-    # The scratchpad is re-added to the system message, so it survives compaction.
+def compact_history(items, question, calls):
+    # Summarise the run so far. The system message stays identical on every step,
+    # so the cached prefix holds. The scratchpad and the calls already made are
+    # sent as user messages.
     transcript = []
     for item in items:
         value = as_dict(item)
@@ -325,23 +337,30 @@ def compact_history(items, question):
         elif value.get("type") == "function_call_output":
             transcript.append(f"tool_result: {str(value.get('output', ''))[:3000]}")
 
-    prompt = ("Summarise this agent run for context compaction. Preserve the original goal, "
-              "decisions made, open items, exact IDs, customer facts, tool outcomes and "
-              "constraints. Do not invent facts. Keep it under 700 words.")
+    prompt = ("Summarise this agent run for context compaction. Use only facts stated in "
+              "tool results or in the user's messages. Preserve the original goal, decisions "
+              "made, open items, exact IDs, customer facts, tool outcomes and constraints. "
+              "List any tool errors exactly as they were returned. Do not add facts from memory "
+              "or from earlier runs, and do not invent names, numbers, dates or file lists. "
+              "If something is missing, say it is missing. Keep it under 700 words.")
     response = create_agent_response([
         {"role": "system", "content": prompt},
         {"role": "user", "content": "Original task:\n" + question +
          "\n\nRun transcript:\n" + "\n".join(transcript[-50:])},
     ])
     summary = response.output_text.strip() or "Context compacted. Check the scratchpad."
+    done = "\n".join(f"- {name}({args})" for name, args in calls) or "none"
 
-    system = AGENT_PROMPT
+    out = [{"role": "system", "content": AGENT_PROMPT}]
     scratchpad = read_scratchpad()
     if scratchpad:
-        system += "\n\nCurrent scratchpad:\n" + scratchpad
-    return [{"role": "system", "content": system},
-            {"role": "user", "content": "Compacted context summary:\n" + summary},
-            {"role": "user", "content": "Continue the original task: " + question}]
+        out.append({"role": "user", "content": "Current scratchpad:\n" + scratchpad})
+    out += [
+        {"role": "user", "content": "Compacted context summary:\n" + summary},
+        {"role": "user", "content": "Tool calls already made (do not repeat them):\n" + done},
+        {"role": "user", "content": "Continue the original task: " + question},
+    ]
+    return out
 
 
 # ---------- the loop ----------
@@ -394,9 +413,19 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
                 return stop_report(f"{c.name} repeated {REPEAT_LIMIT} times with the same "
                                    f"arguments", calls, tokens, started)
 
-            args = json.loads(c.arguments)
             print(f"[step {step}] {c.name}({c.arguments})")
             calls.append((c.name, c.arguments))
+
+            # Malformed JSON from the model goes back to the model as a validation error.
+            try:
+                args = json.loads(c.arguments)
+            except json.JSONDecodeError as e:
+                print("    -> validation error (bad JSON arguments)")
+                result = json.dumps({"ok": False, "error_type": "validation",
+                                     "message": f"arguments were not valid JSON: {e}"})
+                items.append({"type": "function_call_output", "call_id": c.call_id,
+                              "output": result})
+                continue
 
             if c.name == "find_tools":
                 found = find_in_catalogue(catalogue, args.get("query", ""))
@@ -409,6 +438,11 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
             else:
                 result = await call_tool(owner, c.name, args,
                                          read_only=read_only, run_id=run_id)
+                # A failed tool stops the run: the model must not guess the missing result.
+                if tool_failed(result):
+                    print("[stop] tool error; stopping without a final answer")
+                    return (f"Tool {c.name} failed: {result[:300]}\n"
+                            "Stopped without a final answer.")
 
             items.append({"type": "function_call_output", "call_id": c.call_id, "output": result})
 
@@ -416,7 +450,7 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
         counts = measure_context(items, definitions)
         if counts["total"] >= COMPACT_ESTIMATE_TOKENS:
             print("[Compaction] Context threshold reached; summarising older activity.")
-            items = compact_history(items, question)
+            items = compact_history(items, question, calls)
             clear_stale_tool_results(items)
 
         if tokens > TOKEN_BUDGET:
