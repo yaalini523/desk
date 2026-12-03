@@ -222,6 +222,35 @@ def draft_email(to: str, subject: str, body: str) -> str:
 
 SCOPE_OF["draft_email"] = "write"
 
+@mcp.tool()
+def cancel_order(order_id: str, reason: str, dry_run: bool = True) -> str:
+    """Cancel an existing order by ID. Destructive: needs approval. Leave dry_run as true
+    to only report what would be cancelled. Set dry_run to false only when the user has
+    asked for the cancellation to happen."""
+    def cancel():
+        if dry_run:
+            return {"ok": True, "dry_run": True, "order_id": order_id,
+                    "would_cancel": True, "reason": reason}
+        return {"ok": True, "dry_run": False, "order_id": order_id,
+                "status": "cancelled", "reason": reason}
+    return guarded("cancel_order", cancel)
+
+
+SCOPE_OF["cancel_order"] = "write"
+
+
+@mcp.tool()
+def refund(order_id: str, amount: float, reason: str) -> str:
+    """Issue a refund in INR for an order. Amounts above 10,000 are refused by the server."""
+    def issue():
+        if amount > 10000:
+            raise ValueError(f"refund of {amount} exceeds the server limit of 10000")
+        return {"ok": True, "order_id": order_id, "refunded_inr": amount, "reason": reason}
+    return guarded("refund", issue)
+
+
+SCOPE_OF["refund"] = "write"
+
 
 # ---------- per-customer long-term memory ----------
 

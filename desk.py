@@ -7,7 +7,7 @@ from pathlib import Path
 
 import psycopg
 
-from agent import SCRATCHPAD_FILE, clear_scratchpad, run_agent
+from agent import MAX_STEPS, clear_scratchpad, run_agent
 from config import SEARCH_MODE, TOP_K, USE_FILTER
 from messages import (add_policy_turn, add_turn, build_messages, data_count,
                       load_session, new_history, save_session, set_data,
@@ -24,6 +24,8 @@ FOLLOW_UP = re.compile(
     r"|\b(its|this order|that order|those|them|second one|first one|previous)\b",
     re.IGNORECASE,
 )
+
+RESUME_ID = None
 
 
 def show_piece(piece):
@@ -118,15 +120,17 @@ def ask_policy(question, original, history):
 
 # ---------- agent path (/tools and /agent share this) ----------
 
-def run_agent_turn(line, history, max_steps, read_only, keep_scratchpad=False):
-    if not keep_scratchpad:
-        clear_scratchpad()          # each new task starts with a clean scratchpad
+def run_agent_turn(line, history, max_steps, mode, keep_scratchpad=False):
+    global RESUME_ID
+    if not keep_scratchpad and not RESUME_ID:
+        clear_scratchpad()          # each new task starts clean; resumes keep scratchpad
     prior = window(recent_turns(history))
     question = standalone(line, history)
     add_turn(history, "user", line)
     try:
-        reply = asyncio.run(run_agent(question, max_steps=max_steps,
-                                      prior=prior, read_only=read_only))
+        reply = asyncio.run(run_agent(question, max_steps=max_steps, prior=prior,
+                                      mode=mode, resume_id=RESUME_ID))
+        RESUME_ID = None            # the resume applies only to the first run
         print(reply)
         add_turn(history, "assistant", reply)
     except BaseException as e:
@@ -149,20 +153,31 @@ def print_history(history):
 
 
 def main():
+    global RESUME_ID
     parser = argparse.ArgumentParser(description="Desk, Meridian's ops assistant")
     parser.add_argument("--data", help="NDJSON file of order records, for example output/results.jsonl")
+    parser.add_argument(
+        "--mode",
+        choices=("read-only", "ask-on-write", "auto"),
+        default="ask-on-write",
+        help="permission mode for /tools and /agent",
+    )
     parser.add_argument("--read-only", action="store_true",
-                        help="block write tools in /tools and /agent")
+                        help="shorthand for --mode read-only")
+    parser.add_argument("--resume", help="session id of an interrupted /agent run to continue")
     args = parser.parse_args()
 
+    mode = "read-only" if args.read_only else args.mode
+    RESUME_ID = args.resume
     history = new_history()
     running_total = 0
     if args.data:
         load_data(history, args.data)
 
-    label = " [READ-ONLY]" if args.read_only else ""
-    print(f"Desk chat{label}. Commands: /policy <q>  /tools <q>  /agent <q>  "
+    print(f"Desk chat [mode={mode}]. Commands: /policy <q>  /tools <q>  /agent <q>  "
           "/show  /reset  /save <name>  /load <name>  /exit")
+    if RESUME_ID:
+        print(f"Resume queued for session {RESUME_ID}. Type: /agent continue")
 
     while True:
         try:
@@ -210,12 +225,16 @@ def main():
                 print(f"Error: {e}")
             continue
         if line.startswith("/tools "):
-            run_agent_turn(line[7:].strip(), history, max_steps=2, read_only=args.read_only)
+            text = line[7:].strip()
+            if text:
+                run_agent_turn(text, history, max_steps=2, mode=mode)
             continue
         if line.startswith("/agent "):
             text = line[7:].strip()
+            if not text:
+                continue
             keep = text.lower().startswith("continue")   # "continue ..." keeps the scratchpad
-            run_agent_turn(text, history, max_steps=6, read_only=args.read_only,
+            run_agent_turn(text, history, max_steps=MAX_STEPS, mode=mode,
                            keep_scratchpad=keep)
             continue
 

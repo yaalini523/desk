@@ -31,6 +31,9 @@ def create_agent_response(messages, tools=None):
     """Create a non-streaming agent response with retryable provider failures."""
     for attempt in range(1, MAX_TRIES + 1):
         try:
+            if os.getenv("DESK_SIMULATE_FAILURE") == "429":
+                raise SimulatedRateLimit("simulated 429")
+
             kwargs = {"model": MODEL, "input": messages}
             if tools is not None:
                 kwargs["tools"] = tools

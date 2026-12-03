@@ -1,6 +1,5 @@
-# agent.py - the MCP client and the agent loop.
-# Tools are loaded on demand, results are paginated, context is compacted,
-# and a scratchpad and customer memory carry state across steps.
+# agent.py - the MCP client and the agent loop with the Challenge 10 harness:
+# permissions, hooks, Docker sandbox, folder skills, AGENTS.md, and session resume.
 import json
 import os
 import time
@@ -14,13 +13,27 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
-from model import create_agent_response          # retry wrapper lives in model.py
+from harness import (
+    EventLog,
+    last_step,
+    original_question,
+    rebuild_calls,
+    rebuild_context_state,
+    rebuild_items,
+    rebuild_loaded_tools,
+)
+from hooks import HookManager, RunContext
+from model import create_agent_response
+from permissions import ask_user_approval, evaluate_permission
 from prompts import AGENT_PROMPT
+from sandbox import run_python_sandbox
+from skills import load_skill, skills_index_prompt
 
 load_dotenv(find_dotenv())
 
 CONFIG_FILE = "mcp_servers.json"
-MAX_STEPS = 6
+AGENTS_MD_FILE = Path("AGENTS.md")
+MAX_STEPS = 12
 TIMEOUT_SECONDS = 300
 REPEAT_LIMIT = 3
 TOKEN_BUDGET = 60000
@@ -32,17 +45,6 @@ SCRATCHPAD_LIMIT = 4000
 TOOL_RESULTS_DIR = Path("tool-results")
 METRICS_DIR = Path("metrics")
 
-WRITE_TOOLS = {
-    "draft_email",
-    "write_customer_memory",
-    "update_customer_memory",
-    "write_file",
-    "edit_file",
-    "create_directory",
-    "move_file",
-    "delete_file",
-}
-
 TOKENIZER = tiktoken.get_encoding("cl100k_base")
 
 FIND_TOOLS_DEF = {
@@ -50,9 +52,9 @@ FIND_TOOLS_DEF = {
     "name": "find_tools",
     "description": (
         "Search the list of available tools by words describing the task, such as "
-        "'order status', 'stock', 'policy', 'file', 'email'. Returns the names and "
-        "descriptions of matching tools. Call this first when you need a tool that is "
-        "not listed."
+        "'order status', 'stock', 'policy', 'file', 'email', 'cancel', 'refund'. "
+        "Returns the names and descriptions of matching tools. Call this first when "
+        "you need a tool that is not listed."
     ),
     "parameters": {
         "type": "object",
@@ -96,7 +98,60 @@ INTERNAL_TOOL_DEFS = [
             "additionalProperties": False,
         },
     },
+    {
+        "type": "function",
+        "name": "load_skill",
+        "description": "Load the full instructions for a named skill from the skills index.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "run_python",
+        "description": "Run Python code inside an isolated Docker sandbox (no network, /workspace only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "timeout": {"type": "integer"},
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "verify_draft",
+        "description": "Self-verification check: confirms a drafted email references a real order ID verified in this run.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "email_body": {"type": "string"},
+            },
+            "required": ["order_id", "email_body"],
+            "additionalProperties": False,
+        },
+    },
 ]
+
+
+# ---------- system prompt (AGENTS.md + one-line skill index) ----------
+
+def build_system_prompt():
+    parts = [AGENT_PROMPT]
+    if AGENTS_MD_FILE.exists():
+        rules = AGENTS_MD_FILE.read_text(encoding="utf-8").strip()
+        if rules:
+            parts.append("Project instructions (AGENTS.md):\n" + rules)
+    skills_idx = skills_index_prompt()
+    if skills_idx:
+        parts.append(skills_idx)
+    return "\n\n".join(parts)
 
 
 # ---------- servers and tools ----------
@@ -107,7 +162,6 @@ def load_servers():
 
 
 async def connect(stack, cfg):
-    # Open a connection to one server: HTTP if it has a url, otherwise stdio.
     if "url" in cfg:
         token = os.getenv(cfg.get("token_env", ""), "")
         headers = {"Authorization": f"Bearer {token}"}
@@ -122,7 +176,6 @@ async def connect(stack, cfg):
 
 
 async def discover_tools(sessions):
-    # Build the full catalogue from every server. Nothing is sent to the model here.
     catalogue, owner = {}, {}
     for name, session in sessions.items():
         listed = await session.list_tools()
@@ -167,7 +220,6 @@ def update_scratchpad(content):
 
 
 def clear_scratchpad():
-    # Called at the start of each new /agent task, so notes do not bleed between jobs.
     if SCRATCHPAD_FILE.exists():
         SCRATCHPAD_FILE.unlink()
 
@@ -198,48 +250,109 @@ def read_tool_result(handle, offset=0, length=MAX_RESULT_CHARS):
     }, ensure_ascii=False)
 
 
-async def call_tool(owner, name, arguments, read_only=False, run_id=None):
-    # Run one tool call. Internal tools run here; server tools go to their server.
-    if name == "read_scratchpad":
-        return json.dumps({"ok": True, "data": read_scratchpad()})
-    if name == "update_scratchpad":
-        return json.dumps({"ok": True,
-                           "data": update_scratchpad(arguments.get("content", ""))})
-    if name == "read_tool_result":
-        return read_tool_result(arguments.get("handle", ""),
-                                arguments.get("offset", 0),
-                                arguments.get("length", MAX_RESULT_CHARS))
-    if read_only and name in WRITE_TOOLS:
-        print("    -> denied (read-only)")
+async def call_tool(owner, name, arguments, mode="ask-on-write",
+                    run_id=None, ctx=None, hooks=None):
+    # 1. Permission evaluation
+    decision, reason = evaluate_permission(name, arguments, mode)
+
+    # 2. Pre-tool hooks (audit log, argument modification, or blocking)
+    if hooks and ctx:
+        hook_action, arguments, hook_reason = hooks.run_pre_tool(ctx, name, arguments, decision)
+        if hook_action == "block":
+            print(f"    -> blocked by hook ({hook_reason})")
+            return json.dumps({"ok": False, "error_type": "hook_blocked",
+                               "message": hook_reason})
+
+    # 3. Enforce deny / ask permission decisions
+    if decision == "deny":
+        print(f"    -> denied ({reason})")
         return json.dumps({"ok": False, "error_type": "permission",
-                           "message": f"Tool '{name}' is blocked in --read-only mode."})
-    if name not in owner:
-        return json.dumps({"ok": False, "error_type": "validation",
-                           "message": f"unknown tool {name}"})
+                           "message": reason})
 
-    result = await owner[name].call_tool(name, arguments)
-    text = "".join(c.text for c in result.content if hasattr(c, "text"))
-    status = "error" if result.isError else "ok"
-    print(f"    -> {status} ({len(text)} chars)")
-    
-    if len(text) <= MAX_RESULT_CHARS:
-        return text
-    handle = save_tool_result(run_id or uuid4().hex, name, text)
-    return json.dumps({
-        "ok": status == "ok", "truncated": True, "handle": handle,
-        "summary": text[:1200].rstrip(), "total_chars": len(text),
-        "hint": "Call read_tool_result with this handle to read the full result in pages.",
-    }, ensure_ascii=False)
+    if decision == "ask":
+        if not ask_user_approval(name, arguments, reason):
+            print("    -> denied by user")
+            return json.dumps({
+                "ok": False,
+                "error_type": "permission",
+                "message": f"User declined approval for '{name}': {reason}",
+            })
+
+    # 4. Execute internal or MCP tool
+    t0 = time.time()
+    if name == "read_scratchpad":
+        output = json.dumps({"ok": True, "data": read_scratchpad()})
+    elif name == "update_scratchpad":
+        output = json.dumps({"ok": True,
+                             "data": update_scratchpad(arguments.get("content", ""))})
+    elif name == "read_tool_result":
+        output = read_tool_result(arguments.get("handle", ""),
+                                  arguments.get("offset", 0),
+                                  arguments.get("length", MAX_RESULT_CHARS))
+    elif name == "load_skill":
+        output = load_skill(arguments.get("name", ""))
+    elif name == "run_python":
+        output = run_python_sandbox(arguments.get("code", ""),
+                                    arguments.get("timeout", 15))
+    elif name == "verify_draft":
+        oid = str(arguments.get("order_id", "")).upper()
+        body = arguments.get("email_body", "")
+        in_orders = ctx is not None and oid in ctx.verified_orders
+        in_body = bool(oid) and oid in body.upper()
+        ok = in_orders and in_body
+        output = json.dumps({
+            "ok": ok,
+            "error_type": None if ok else "verification",
+            "order_verified": in_orders,
+            "order_in_body": in_body,
+            "message": "Draft verified." if ok else
+                       f"Order {oid} was not verified via get_order or is missing from email_body.",
+        })
+    elif name not in owner:
+        output = json.dumps({"ok": False, "error_type": "validation",
+                             "message": f"unknown tool {name}"})
+    else:
+        result = await owner[name].call_tool(name, arguments)
+        text = "".join(c.text for c in result.content if hasattr(c, "text"))
+        status = "error" if result.isError else "ok"
+        print(f"    -> {status} ({len(text)} chars)")
+
+        if result.isError:
+            output = json.dumps({
+                "ok": False,
+                "error_type": "tool_error",
+                "message": text[:MAX_RESULT_CHARS],
+            }, ensure_ascii=False)
+        elif len(text) <= MAX_RESULT_CHARS:
+            output = text
+        else:
+            handle = save_tool_result(run_id or uuid4().hex, name, text)
+            output = json.dumps({
+                "ok": True, "truncated": True, "handle": handle,
+                "summary": text[:1200].rstrip(), "total_chars": len(text),
+                "hint": "Call read_tool_result with this handle to read the full result in pages.",
+            }, ensure_ascii=False)
+
+    # 5. Post-tool hooks (audit log + verified order/draft tracking)
+    duration_ms = int((time.time() - t0) * 1000)
+    if hooks and ctx:
+        output = hooks.run_post_tool(ctx, name, arguments, output, duration_ms)
+    return output
 
 
-def tool_failed(result):
-    # True when a tool result is a JSON object with "ok": false.
-    # Plain-text results (some servers return text) are treated as success.
+def should_hard_stop(name, result):
+    """Stop immediately on external MCP tool failures so the model does not invent missing data.
+    Permission denials, verification failures, sandbox non-zero exits, and skill lookups
+    feed back to the model so it can report the block or self-correct."""
+    if name in ("run_python", "verify_draft", "load_skill"):
+        return False
     try:
         data = json.loads(result)
     except (TypeError, ValueError):
         return False
-    return isinstance(data, dict) and data.get("ok") is False
+    if not (isinstance(data, dict) and data.get("ok") is False):
+        return False
+    return data.get("error_type") not in ("permission", "hook_blocked", "validation", "not_found")
 
 
 def stop_report(reason, calls, tokens, started):
@@ -313,7 +426,6 @@ def save_context_usage(run_id, step, counts, usage):
 # ---------- context hygiene: stale results and compaction ----------
 
 def clear_stale_tool_results(items, keep=4):
-    # Keep the newest few tool results in full. Older ones are replaced with a marker.
     positions = [i for i, item in enumerate(items)
                  if as_dict(item).get("type") == "function_call_output"]
     for i in positions[:-keep]:
@@ -322,10 +434,8 @@ def clear_stale_tool_results(items, keep=4):
         items[i] = item
 
 
-def compact_history(items, question, calls):
-    # Summarise the run so far. The system message stays identical on every step,
-    # so the cached prefix holds. The scratchpad and the calls already made are
-    # sent as user messages.
+def compact_history(items, question, calls, system_prompt):
+    # Keeps system_prompt identical across steps so the prompt cache prefix holds.
     transcript = []
     for item in items:
         value = as_dict(item)
@@ -351,7 +461,7 @@ def compact_history(items, question, calls):
     summary = response.output_text.strip() or "Context compacted. Check the scratchpad."
     done = "\n".join(f"- {name}({args})" for name, args in calls) or "none"
 
-    out = [{"role": "system", "content": AGENT_PROMPT}]
+    out = [{"role": "system", "content": system_prompt}]
     scratchpad = read_scratchpad()
     if scratchpad:
         out.append({"role": "user", "content": "Current scratchpad:\n" + scratchpad})
@@ -365,23 +475,55 @@ def compact_history(items, question, calls):
 
 # ---------- the loop ----------
 
-async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_only=False):
-    run_id = uuid4().hex
-    items = [{"role": "system", "content": AGENT_PROMPT}]
-    scratchpad = read_scratchpad()
-    if scratchpad:
-        items.append({"role": "user", "content": "Current scratchpad:\n" + scratchpad})
-    if isinstance(prior, list):
-        items.extend(prior)
-    elif prior:
-        items.append({"role": "user", "content": "Earlier in this conversation:\n" + prior})
-    items.append({"role": "user", "content": question})
+async def agent_loop(question, catalogue, owner, max_steps, prior=None,
+                     mode="ask-on-write", read_only=False, log=None,
+                     resume_items=None, start_step=1, resume_loaded=None,
+                     resume_calls=None, resume_events=None):
+    if read_only:
+        mode = "read-only"
 
-    loaded = {}                      # tools the model has asked for so far
-    calls, seen, tokens = [], {}, 0
+    run_id = log.run_id if log else uuid4().hex
+    system_prompt = build_system_prompt()
+    ctx = RunContext(run_id=run_id, mode=mode, question=question)
+    hooks = HookManager()
+
+    if resume_events:
+        rebuild_context_state(resume_events, ctx)
+
+    if resume_items is not None:
+        items = resume_items
+    else:
+        items = [{"role": "system", "content": system_prompt}]
+        if log:
+            log.append("system", content=system_prompt)
+
+        scratchpad = read_scratchpad()
+        if scratchpad:
+            sp_msg = {"role": "user", "content": "Current scratchpad:\n" + scratchpad}
+            items.append(sp_msg)
+            if log:
+                log.append("prior", items=[sp_msg])
+
+        if isinstance(prior, list) and prior:
+            items.extend(prior)
+            if log:
+                log.append("prior", items=prior)
+        elif prior:
+            prior_msg = {"role": "user", "content": "Earlier in this conversation:\n" + prior}
+            items.append(prior_msg)
+            if log:
+                log.append("prior", items=[prior_msg])
+
+        items.append({"role": "user", "content": question})
+        if log:
+            log.append("user", content=question)
+
+    loaded = dict(resume_loaded or {})
+    calls = list(resume_calls or [])
+    seen, tokens = {}, 0
     started = time.time()
 
-    for step in range(1, max_steps + 1):
+    for step in range(start_step, max_steps + 1):
         if time.time() - started > TIMEOUT_SECONDS:
             return stop_report(f"time limit of {TIMEOUT_SECONDS}s reached", calls, tokens, started)
 
@@ -402,10 +544,26 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
 
         requested = [o for o in response.output if o.type == "function_call"]
         if not requested:
+            stop_action, stop_reason = hooks.run_on_stop(ctx, response.output_text)
+            if stop_action == "block":
+                print(f"[on_stop blocked] {stop_reason}")
+                items.append({"role": "assistant", "content": response.output_text})
+                items.append({"role": "user", "content": stop_reason})
+                if log:
+                    log.append("assistant", content=response.output_text)
+                    log.append("user", content=stop_reason)
+                continue
+
+            if log:
+                log.append("final", text=response.output_text)
             print(f"[step {step}] finished. tokens={tokens}, time={time.time() - started:.1f}s")
             return response.output_text
 
         items += list(response.output)
+        if log:
+            log.append("model_output", step=step,
+                       items=[as_dict(o) for o in response.output])
+
         for c in requested:
             key = (c.name, c.arguments)
             seen[key] = seen.get(key, 0) + 1
@@ -415,8 +573,10 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
 
             print(f"[step {step}] {c.name}({c.arguments})")
             calls.append((c.name, c.arguments))
+            if log:
+                log.append("tool_requested", step=step, call_id=c.call_id,
+                           name=c.name, arguments=c.arguments)
 
-            # Malformed JSON from the model goes back to the model as a validation error.
             try:
                 args = json.loads(c.arguments)
             except json.JSONDecodeError as e:
@@ -425,33 +585,44 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
                                      "message": f"arguments were not valid JSON: {e}"})
                 items.append({"type": "function_call_output", "call_id": c.call_id,
                               "output": result})
+                if log:
+                    log.append("tool_result", call_id=c.call_id, output=result)
                 continue
 
             if c.name == "find_tools":
                 found = find_in_catalogue(catalogue, args.get("query", ""))
                 for tool in found:
                     loaded[tool["name"]] = tool
+                if log and found:
+                    log.append("tools_loaded", names=[t["name"] for t in found])
                 print(f"    -> loaded {[t['name'] for t in found]}")
                 result = json.dumps({"ok": True, "data": [
                     {"name": t["name"], "description": t["description"]} for t in found
                 ] or "no matching tools"})
             else:
-                result = await call_tool(owner, c.name, args,
-                                         read_only=read_only, run_id=run_id)
-                # A failed tool stops the run: the model must not guess the missing result.
-                if tool_failed(result):
+                result = await call_tool(
+                    owner, c.name, args,
+                    mode=mode, run_id=run_id, ctx=ctx, hooks=hooks,
+                )
+                if should_hard_stop(c.name, result):
                     print("[stop] tool error; stopping without a final answer")
+                    if log:
+                        log.append("tool_result", call_id=c.call_id, output=result)
                     return (f"Tool {c.name} failed: {result[:300]}\n"
                             "Stopped without a final answer.")
 
             items.append({"type": "function_call_output", "call_id": c.call_id, "output": result})
+            if log:
+                log.append("tool_result", call_id=c.call_id, output=result)
 
         clear_stale_tool_results(items)
         counts = measure_context(items, definitions)
         if counts["total"] >= COMPACT_ESTIMATE_TOKENS:
             print("[Compaction] Context threshold reached; summarising older activity.")
-            items = compact_history(items, question, calls)
+            items = compact_history(items, question, calls, system_prompt)
             clear_stale_tool_results(items)
+            if log:
+                log.append("compacted", items=[as_dict(i) for i in items])
 
         if tokens > TOKEN_BUDGET:
             return stop_report(f"token budget of {TOKEN_BUDGET} reached", calls, tokens, started)
@@ -459,13 +630,43 @@ async def agent_loop(question, catalogue, owner, max_steps, prior=None, read_onl
     return stop_report(f"step limit of {max_steps} reached", calls, tokens, started)
 
 
-async def run_agent(question, max_steps=MAX_STEPS, prior=None, read_only=False):
+async def run_agent(question, max_steps=MAX_STEPS, prior=None,
+                    mode="ask-on-write", read_only=False, resume_id=None):
+    if read_only:
+        mode = "read-only"
+
     async with AsyncExitStack() as stack:
         sessions = {}
         for name, cfg in load_servers().items():
             sessions[name] = await connect(stack, cfg)
             print(f"[connected] {name}")
-
         catalogue, owner = await discover_tools(sessions)
-        return await agent_loop(question, catalogue, owner, max_steps,
-                                prior=prior, read_only=read_only)
+
+        if resume_id:
+            log = EventLog(resume_id)
+            events = log.read_all()
+            if not events:
+                return f"No session named {resume_id}."
+            if any(e["kind"] == "final" for e in events):
+                return "This session already finished. Its answer is in the log."
+            print(f"[resume] {resume_id}: {len(events)} events replayed")
+            return await agent_loop(
+                original_question(events, fallback=question),
+                catalogue,
+                owner,
+                max_steps,
+                mode=mode,
+                log=log,
+                resume_items=rebuild_items(events),
+                start_step=last_step(events) + 1,
+                resume_loaded=rebuild_loaded_tools(events, catalogue),
+                resume_calls=rebuild_calls(events),
+                resume_events=events,
+            )
+
+        log = EventLog(uuid4().hex)
+        print(f"[session] {log.run_id}")
+        return await agent_loop(
+            question, catalogue, owner, max_steps,
+            prior=prior, mode=mode, log=log,
+        )
