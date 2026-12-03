@@ -47,6 +47,9 @@ METRICS_DIR = Path("metrics")
 
 TOKENIZER = tiktoken.get_encoding("cl100k_base")
 
+INTERNAL_TOOLS = {"find_tools", "load_skill", "read_scratchpad", "update_scratchpad",
+                  "read_tool_result", "run_python", "verify_draft"}
+
 FIND_TOOLS_DEF = {
     "type": "function",
     "name": "find_tools",
@@ -86,7 +89,9 @@ INTERNAL_TOOL_DEFS = [
     {
         "type": "function",
         "name": "read_tool_result",
-        "description": "Read one page of a saved tool result, by its handle.",
+        "description": "Read one page of a large tool result that Desk saved earlier. "
+                       "The handle is the 'handle' field from that earlier result, "
+                       "which looks like '<run_id>-<tool>-<hex>.txt'. Never pass a call_id.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -341,10 +346,10 @@ async def call_tool(owner, name, arguments, mode="ask-on-write",
 
 
 def should_hard_stop(name, result):
-    """Stop immediately on external MCP tool failures so the model does not invent missing data.
-    Permission denials, verification failures, sandbox non-zero exits, and skill lookups
-    feed back to the model so it can report the block or self-correct."""
-    if name in ("run_python", "verify_draft", "load_skill"):
+    # Only failures from external MCP tools stop the run. Internal tool errors
+    # (bad handle, unknown skill, sandbox exit code, failed verification) go back
+    # to the model so it can correct itself.
+    if name in INTERNAL_TOOLS:
         return False
     try:
         data = json.loads(result)
