@@ -8,17 +8,17 @@ from openai import OpenAI, APIConnectionError, APITimeoutError
 load_dotenv(find_dotenv())
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
-BASE_URL = "https://openrouter.ai/api/v1"
-MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+BASE_URL = os.getenv("OPENROUTER_BASE_URL")
+MODEL = os.getenv("OPENROUTER_MODEL")                        
 PROVIDER = "openrouter" if "openrouter" in BASE_URL else "azure"
 # API_KEY = os.getenv("AZURE_AI_API_KEY")
 # BASE_URL = os.getenv("AZURE_AI_BASE_URL")
-# MODEL = os.getenv("AZURE_AI_DEPLOYMENT", "gpt-6.2-sol")
+# MODEL = os.getenv("AZURE_AI_DEPLOYMENT")
 MAX_TRIES = 3
 RETRY_CODES = (429, 500, 502, 503, 504)  # errors that can succeed on a later try
 
 if not API_KEY or not BASE_URL:
-    sys.exit("Set AZURE_AI_API_KEY and AZURE_AI_BASE_URL in .env")
+    sys.exit("Set OPENROUTER_API_KEY and OPENROUTER_BASE_URL in .env")
 
 client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
